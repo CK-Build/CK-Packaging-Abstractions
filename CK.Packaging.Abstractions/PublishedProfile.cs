@@ -2,6 +2,8 @@ using CK.Core;
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Diagnostics.CodeAnalysis;
+using System.Linq;
 using System.IO;
 
 namespace CK.Packaging.Abstractions;
@@ -35,6 +37,9 @@ public sealed partial class PublishedProfile
     readonly TransitiveDependencies _transitiveDependencies;
     readonly ImmutableArray<PublishedFeed> _feeds;
     readonly ImmutableArray<UpstreamProfile> _upstreams;
+    readonly ImmutableArray<string> _tombstones;
+    readonly ImmutableArray<PackageInstance> _retired;
+    readonly Dictionary<string, PackageInstance> _retiredIndex;
     readonly bool _isDeprecated;
     string? _toString;
 
@@ -78,6 +83,15 @@ public sealed partial class PublishedProfile
     /// same World (see <see cref="UpstreamProfile.IsSameWorld(UpstreamProfile)"/>) nor one of this profile's
     /// own World. Defaults to empty.
     /// </param>
+    /// <param name="tombstones">
+    /// The identifiers of the <see cref="ProducedPackages"/> that are tombstones. Must not contain the same identifier
+    /// twice (case insensitive). Defaults to empty.
+    /// </param>
+    /// <param name="retired">
+    /// The packages retired by this World, each in its tombstone version. Must not contain the same identifier twice,
+    /// must contain every <paramref name="tombstones"/> in its produced version, and a retired package that is produced
+    /// must be one of the <paramref name="tombstones"/>. Defaults to empty.
+    /// </param>
     public PublishedProfile( Uri stackUrl,
                              WorldName world,
                              TimeVersion version,
@@ -86,7 +100,9 @@ public sealed partial class PublishedProfile
                              TransitiveDependencies? transitiveDependencies = null,
                              bool isDeprecated = false,
                              ImmutableArray<PublishedFeed> feeds = default,
-                             ImmutableArray<UpstreamProfile> upstreams = default )
+                             ImmutableArray<UpstreamProfile> upstreams = default,
+                             ImmutableArray<string> tombstones = default,
+                             ImmutableArray<PackageInstance> retired = default )
     {
         ArgumentNullException.ThrowIfNull( stackUrl );
         ArgumentNullException.ThrowIfNull( world );
@@ -111,6 +127,8 @@ public sealed partial class PublishedProfile
         CheckTransitiveDependencies( _transitiveDependencies, directIndex, _producedPackages, repositoryIds );
         _feeds = CheckFeeds( feeds );
         _upstreams = CheckUpstreams( upstreams, stackUrl, world );
+        _tombstones = CheckTombstones( tombstones, _producedPackages );
+        _retired = CheckRetired( retired, _tombstones, _producedPackages, out _retiredIndex );
         _stackUrl = stackUrl;
         _world = world;
         _version = version;
@@ -130,6 +148,9 @@ public sealed partial class PublishedProfile
         _transitiveDependencies = o._transitiveDependencies;
         _feeds = o._feeds;
         _upstreams = o._upstreams;
+        _tombstones = o._tombstones;
+        _retired = o._retired;
+        _retiredIndex = o._retiredIndex;
         _isDeprecated = isDeprecated;
         _toString = o._toString;
     }
@@ -185,6 +206,81 @@ public sealed partial class PublishedProfile
             }
         }
         return upstreams;
+    }
+
+    // The tombstones are sorted (case insensitive): a profile is in a canonical form.
+    static ImmutableArray<string> CheckTombstones( ImmutableArray<string> tombstones,
+                                                   Dictionary<string, PackageInstance> produced )
+    {
+        // A default array is an empty one: a profile written before the tombstones existed carries none.
+        if( tombstones.IsDefault ) return [];
+        tombstones = tombstones.Sort( StringComparer.OrdinalIgnoreCase );
+        for( int i = 0; i < tombstones.Length; ++i )
+        {
+            var t = tombstones[i];
+            if( string.IsNullOrWhiteSpace( t ) )
+            {
+                throw new ArgumentException( $"Null or empty tombstone at index {i}.", nameof( tombstones ) );
+            }
+            if( i > 0 && StringComparer.OrdinalIgnoreCase.Equals( tombstones[i - 1], t ) )
+            {
+                throw new ArgumentException( $"Tombstone '{t}' appears more than once in the profile.", nameof( tombstones ) );
+            }
+            if( !produced.ContainsKey( t ) )
+            {
+                throw new ArgumentException( $"Tombstone '{t}' is not a produced package of the profile.", nameof( tombstones ) );
+            }
+        }
+        return tombstones;
+    }
+
+    // The retired packages are sorted by identifier. A tombstone is retired (in its produced version) and a produced
+    // package can only be retired when it is a tombstone: a package that is produced again is no more retired.
+    static ImmutableArray<PackageInstance> CheckRetired( ImmutableArray<PackageInstance> retired,
+                                                         ImmutableArray<string> tombstones,
+                                                         Dictionary<string, PackageInstance> produced,
+                                                         out Dictionary<string, PackageInstance> index )
+    {
+        index = new Dictionary<string, PackageInstance>( StringComparer.OrdinalIgnoreCase );
+        if( retired.IsDefault ) retired = [];
+        retired = retired.Sort();
+        for( int i = 0; i < retired.Length; ++i )
+        {
+            var p = retired[i];
+            if( p is null )
+            {
+                throw new ArgumentException( $"Null retired package at index {i}.", nameof( retired ) );
+            }
+            if( !index.TryAdd( p.PackageId, p ) )
+            {
+                throw new ArgumentException( $"Retired package '{p.PackageId}' appears more than once in the profile: "
+                                             + $"'{index[p.PackageId].Version}' and '{p.Version}'.",
+                                             nameof( retired ) );
+            }
+            if( produced.TryGetValue( p.PackageId, out var producedPackage ) )
+            {
+                if( !tombstones.Contains( p.PackageId, StringComparer.OrdinalIgnoreCase ) )
+                {
+                    throw new ArgumentException( $"Retired package '{p}' is produced by this profile ('{producedPackage}') "
+                                                 + "and is not a tombstone: a package produced again is no more retired.",
+                                                 nameof( retired ) );
+                }
+                if( producedPackage.Version != p.Version )
+                {
+                    throw new ArgumentException( $"Retired package '{p}' is the tombstone '{producedPackage}' of this "
+                                                 + "profile: its version must be the produced one.",
+                                                 nameof( retired ) );
+                }
+            }
+        }
+        foreach( var t in tombstones )
+        {
+            if( !index.ContainsKey( t ) )
+            {
+                throw new ArgumentException( $"Tombstone '{produced[t]}' must also be a retired package.", nameof( retired ) );
+            }
+        }
+        return retired;
     }
 
     // Indexes the packages of the (sorted) repositories and checks the profile's coherency. The
@@ -414,6 +510,51 @@ public sealed partial class PublishedProfile
     public ImmutableArray<UpstreamProfile> Upstreams => _upstreams;
 
     /// <summary>
+    /// Gets the identifiers of the <see cref="ProducedPackages"/> that are tombstones (ordered, case insensitive): the
+    /// package published by a retired project, only to tell its consumers that it is retired (its build fails with
+    /// the migration message). A consumer should never choose one.
+    /// <para>
+    /// A tombstone is published once: the next profiles don't produce it any more, they list it in
+    /// <see cref="Retired"/>. Empty for a profile written before the tombstones were recorded.
+    /// </para>
+    /// </summary>
+    public ImmutableArray<string> Tombstones => _tombstones;
+
+    /// <summary>
+    /// Gets whether a produced package is a tombstone (see <see cref="Tombstones"/>).
+    /// </summary>
+    /// <param name="packageId">The package identifier.</param>
+    /// <returns>True if the package is produced by this profile as a tombstone.</returns>
+    public bool IsTombstone( string packageId )
+    {
+        ArgumentNullException.ThrowIfNull( packageId );
+        return _retiredIndex.TryGetValue( packageId, out _ ) && _producedPackages.ContainsKey( packageId );
+    }
+
+    /// <summary>
+    /// Gets the packages retired by this World, each in its tombstone version, ordered by identifier. A consumer
+    /// knows from any profile after the tombstone's own that a package that is not produced any more has been
+    /// retired, and where its tombstone (whose message names the replacement) is.
+    /// <para>
+    /// The <see cref="Tombstones"/> of this profile are retired. A retired package that is produced again leaves
+    /// this list. Empty for a profile written before the retired packages were recorded.
+    /// </para>
+    /// </summary>
+    public ImmutableArray<PackageInstance> Retired => _retired;
+
+    /// <summary>
+    /// Gets the tombstone of a retired package (see <see cref="Retired"/>).
+    /// </summary>
+    /// <param name="packageId">The package identifier.</param>
+    /// <param name="tombstone">The tombstone (the package in its tombstone version).</param>
+    /// <returns>True if the package is retired.</returns>
+    public bool TryGetRetired( string packageId, [NotNullWhen( true )] out PackageInstance? tombstone )
+    {
+        ArgumentNullException.ThrowIfNull( packageId );
+        return _retiredIndex.TryGetValue( packageId, out tombstone );
+    }
+
+    /// <summary>
     /// Gets the <see cref="Feeds"/> to which the publisher pushes a package version (see
     /// <see cref="PublishedFeed.IsPushTargetOf(SVersion)"/>), in their configuration order. This is where a
     /// <see cref="ProducedPackages"/> instance is expected to be found.
@@ -427,6 +568,31 @@ public sealed partial class PublishedProfile
         {
             if( f.IsPushTargetOf( version ) ) yield return f;
         }
+    }
+
+    /// <summary>
+    /// Gets whether this profile carries the versions of a set of package references (typically the ones of a
+    /// solution): every reference to a package of the World is produced by this profile in its referenced version.
+    /// The other references (the third-party packages) are ignored.
+    /// <para>
+    /// The packages of the World are given: a profile only knows what it produces, not what the other profiles of its
+    /// World produce (a package that this profile doesn't produce any more is still a package of the World). See
+    /// <see cref="PublishedIndex.GetCandidates(IEnumerable{PackageInstance})"/> to choose the profiles to consider.
+    /// </para>
+    /// </summary>
+    /// <param name="references">The package references.</param>
+    /// <param name="worldPackages">The identifiers of the packages of the World (case insensitive).</param>
+    /// <returns>True when this profile carries the versions.</returns>
+    public bool Carries( IEnumerable<PackageInstance> references, IReadOnlySet<string> worldPackages )
+    {
+        ArgumentNullException.ThrowIfNull( references );
+        ArgumentNullException.ThrowIfNull( worldPackages );
+        foreach( var r in references )
+        {
+            if( !worldPackages.Contains( r.PackageId ) ) continue;
+            if( !_producedPackages.TryGetValue( r.PackageId, out var p ) || !p.Version.Equals( r.Version ) ) return false;
+        }
+        return true;
     }
 
     /// <summary>

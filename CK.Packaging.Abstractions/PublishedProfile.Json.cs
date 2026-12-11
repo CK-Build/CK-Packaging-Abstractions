@@ -51,6 +51,25 @@ public sealed partial class PublishedProfile
             u.Write( w );
         }
         w.WriteEndArray();
+        // The tombstones and the retired packages are written only when there are some: most profiles have none.
+        if( _tombstones.Length > 0 )
+        {
+            w.WriteStartArray( "Tombstones" );
+            foreach( var t in _tombstones )
+            {
+                w.WriteStringValue( t );
+            }
+            w.WriteEndArray();
+        }
+        if( _retired.Length > 0 )
+        {
+            w.WriteStartArray( "Retired" );
+            foreach( var p in _retired )
+            {
+                w.WriteStringValue( p.ToString() );
+            }
+            w.WriteEndArray();
+        }
         w.WriteEndObject();
     }
 
@@ -122,6 +141,8 @@ public sealed partial class PublishedProfile
         TransitiveDependencies? transitiveDependencies = null;
         ImmutableArray<PublishedFeed>.Builder? feeds = null;
         ImmutableArray<UpstreamProfile>.Builder? upstreams = null;
+        ImmutableArray<string>.Builder? tombstones = null;
+        ImmutableArray<PackageInstance>.Builder? retired = null;
         while( r.Read() && r.TokenType == JsonTokenType.PropertyName )
         {
             var name = JsonHelper.StartProperty( ref r );
@@ -172,6 +193,18 @@ public sealed partial class PublishedProfile
                     }
                     JsonHelper.EnsureEndArray( ref r, name );
                     break;
+                case "Tombstones":
+                    JsonHelper.EnsureStartArray( ref r, name );
+                    tombstones = ImmutableArray.CreateBuilder<string>();
+                    while( r.Read() && r.TokenType != JsonTokenType.EndArray )
+                    {
+                        tombstones.Add( JsonHelper.GetString( ref r, name ) );
+                    }
+                    JsonHelper.EnsureEndArray( ref r, name );
+                    break;
+                case "Retired":
+                    retired = JsonHelper.ReadPackageInstances( ref r, name );
+                    break;
                 default:
                     r.Skip();
                     break;
@@ -191,6 +224,9 @@ public sealed partial class PublishedProfile
                                      // Optional too: absent means "unknown" (a profile written before).
                                      feeds?.DrainToImmutable() ?? [],
                                      // Optional as well, with the same meaning.
-                                     upstreams?.DrainToImmutable() ?? [] );
+                                     upstreams?.DrainToImmutable() ?? [],
+                                     // Optional and absent when empty: absent means "none".
+                                     tombstones?.DrainToImmutable() ?? [],
+                                     retired?.DrainToImmutable() ?? [] );
     }
 }

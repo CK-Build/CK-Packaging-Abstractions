@@ -3,6 +3,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 
@@ -248,6 +249,33 @@ public sealed class PublishedIndex
     {
         ArgumentNullException.ThrowIfNull( groupName );
         return _alive.TryGetValue( groupName, out var versions ) ? versions : [];
+    }
+
+    /// <summary>
+    /// Gets the versions of the profiles that can carry the versions of a set of package references (typically the
+    /// ones of a solution, see <see cref="PublishedProfile.Carries"/>): the profiles of the groups that the versions
+    /// name, their branch and whether they are CI builds (see <see cref="GetGroupName(string, bool)"/>). A profile
+    /// also carries the packages that were not built on its branch, in the versions of a parent branch: the versions
+    /// can name several groups.
+    /// <para>
+    /// The alive profiles come first, the latest first, then the deprecated ones, the latest first. The latest is
+    /// the right one when several profiles carry the versions: a package keeps its version across the publications
+    /// until it changes, and a change of a package changes the versions of its consumers (CKli builds them), so the
+    /// same versions of the referenced packages mean the same packages in their closure.
+    /// </para>
+    /// </summary>
+    /// <param name="references">The package references. A version that is not a CSemVer one names no group.</param>
+    /// <returns>The candidate profile versions.</returns>
+    public IEnumerable<TimeVersion> GetCandidates( IEnumerable<PackageInstance> references )
+    {
+        ArgumentNullException.ThrowIfNull( references );
+        var groups = new HashSet<string>( StringComparer.Ordinal );
+        foreach( var r in references )
+        {
+            if( r.Version.BranchName is string branch ) groups.Add( GetGroupName( branch, r.Version.IsCI ) );
+        }
+        return groups.SelectMany( g => GetAlive( g ) ).OrderDescending()
+                     .Concat( groups.SelectMany( g => GetDeprecated( g ) ).OrderDescending() );
     }
 
     /// <summary>
