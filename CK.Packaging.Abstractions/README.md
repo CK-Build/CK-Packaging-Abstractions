@@ -1,9 +1,14 @@
 # CK.Packaging.Abstractions
 
 This package defines what a CKli World *published*: the immutable, serializable description of a
-coherent set of package instances. It is a contract, not a tool. There is no I/O here, no monitor,
-no process: only value types and their Json representation, so that anything - CKli itself, its
-plugins, a build server, a dashboard - can agree on what a publication is.
+coherent set of package instances. It is a contract, not a tool. There is no monitor and no process
+here, and the few file accesses are explicit helpers: mostly value types and their Json
+representation, so that anything - CKli itself, its plugins, a build server, a dashboard - can agree
+on what a publication is.
+
+It also holds the other contracts between CKli and the tools that read what it writes without it:
+the configuration file of a CK solution ([below](#the-configuration-file-of-a-ck-solution)) and the
+folder layout of a Stack on a machine ([`StackLayout`](StackLayout.cs)).
 
 Its only dependency is [CK.SVersion](https://github.com/CK-Build/CK-SVersion/blob/stable/CK.SVersion/README.md),
 which brings `SVersion` and `PackageInstance`. That is deliberate: like CK.SVersion, this package
@@ -292,6 +297,38 @@ LTS names (`WorldName.IsValidLTSName`), distinct and in ordinal order.
 
 `LTSWorlds` is written only when not empty: the indexes of the LTS Worlds, and of a Stack without
 any, are unchanged. Empty means "none or unknown" - an index written before it has none.
+
+## The configuration file of a CK solution
+
+A CK solution is configured by a Json file with comments (the CK configurator edits these comments):
+the central one at the root of its repository, the ones of its deployments and the ones that
+CK.AppBuilder generates. [`CKonfFile`](CKonfFile.cs) is the rule of its name, shared by CKli and the
+CK tools:
+
+- The file is **`ckonf.jsonc`** (`FileName`). **`ckonf.json`** (`FallbackFileName`), its former name,
+  is read when there is no `ckonf.jsonc`.
+- **A writer moves it:** a tool that rewrites a `ckonf.json` writes `ckonf.jsonc` and deletes
+  `ckonf.json` (`Write`): git sees a rename. Nothing else moves an existing file.
+- **Both files in the same folder is an error:** which one is right is unknown.
+
+`TryFind` resolves the file in a folder, `TryResolve` among any set of names (the entries of a git
+tree): both fail with an error naming the two files when both exist.
+
+The central file can name the catalog of the solution, in its `"$configurator"` root key:
+
+```jsonc
+{
+  // The catalog of the solution: a published profile of a World.
+  "$configurator": { "World": "https://github.com/CK-Build/CK-Stack", "Version": "2026.12.14" }
+}
+```
+
+[`ConfiguratorKey`](ConfiguratorKey.cs) reads it (the key names are case insensitive) and sets its
+`Version` without rewriting the file: only the `Version` string changes (or is inserted after the
+`World` one), so the comments and the layout stay. The `World` is a Stack url, followed by
+`/tree/main/@{LTS}` for a Long Term Support World: `Designates( stackUrl, ltsName )` tells whether
+it is a given World. CKli writes the `Version` when it aligns a World on the profile of a World
+Reference (`ckli deps update`), the configurator reads it.
 
 ## Json serialization
 
